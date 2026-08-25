@@ -7,7 +7,18 @@ authors = [
     { name = "Jayaram Kancherla", email = "jayaram.kancherla@gmail.com" }
 ]
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "biocframe>=0.7.3",
+    "importlib-metadata>=9.0.0 ; python_full_version < '3.8'",
+    "sqlalchemy>=2.0.52",
+]
+
+[project.optional-dependencies]
+testing = [
+    "pytest>=9.1.1",
+    "pytest-cov>=7.1.0",
+    "setuptools>=84.0.0",
+]
 
 [build-system]
 requires = ["hatchling", "hatch-vcs"]
