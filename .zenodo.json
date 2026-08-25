@@ -1,0 +1,14 @@
+{
+  "title": "pybiocfilecache",
+  "description": "File based cache for resources and metadata",
+  "creators": [
+    {
+      "name": "Jayaram Kancherla",
+      "affiliation": "YOUR_AFFILIATION",
+      "orcid": "0000-0000-0000-0000"
+    }
+  ],
+  "access_right": "open",
+  "license": "MIT",
+  "upload_type": "software"
+}
