@@ -1,6 +1,7 @@
 import logging
+import shutil
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from time import sleep, time
 from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple, Union
@@ -28,6 +29,19 @@ __copyright__ = "Jayaram Kancherla"
 __license__ = "MIT"
 
 logger = logging.getLogger(__name__)
+
+
+def _now() -> datetime:
+    """Return current UTC time as a naive datetime matching SQLite CURRENT_TIMESTAMP."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _normalize_datetime(dt: Optional[datetime]) -> Optional[datetime]:
+    """Normalize an optional datetime to naive UTC."""
+    if dt is not None and dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    
+    return dt
 
 
 class BiocFileCache:
@@ -63,7 +77,7 @@ class BiocFileCache:
         if db_schema_version != SCHEMA_VERSION:
             raise RuntimeError(f"Database version is not {SCHEMA_VERSION}.")
 
-        self._last_cleanup = datetime.now()
+        self._last_cleanup = _now()
 
     def _setup_cache_dir(self) -> bool:
         if not self.config.cache_dir.exists():
@@ -106,6 +120,14 @@ class BiocFileCache:
 
             return SCHEMA_VERSION
 
+    def _resolve_rpath(self, rpath: str, rtype: Optional[str]) -> Path:
+        """Resolve a stored resource path against cache_dir when relative."""
+        path = Path(rpath)
+        if rtype in ("relative", "web") and not path.is_absolute():
+            return self.config.cache_dir / path
+        
+        return path
+
     def _get_detached_resource(self, session: Session, obj: Union[Resource, Metadata]) -> Optional[dict]:
         """Get a detached copy of a resource."""
         if obj is None:
@@ -114,9 +136,8 @@ class BiocFileCache:
         session.expunge(obj)
         obj_dict = obj.to_dict()
 
-        if isinstance(obj, Resource):
-            if obj_dict["rtype"] == "relative":
-                obj_dict["rpath"] = f"{self.config.cache_dir}/{obj_dict['rpath']}"
+        if isinstance(obj, Resource) and obj_dict["rtype"] in ("relative", "web"):
+            obj_dict["rpath"] = str(self._resolve_rpath(obj_dict["rpath"], obj_dict["rtype"]))
 
         return obj_dict
 
@@ -161,7 +182,7 @@ class BiocFileCache:
         if self.config.cleanup_interval is None:
             return False
 
-        return datetime.now() - self._last_cleanup > self.config.cleanup_interval
+        return _now() - self._last_cleanup > self.config.cleanup_interval
 
     def cleanup(self) -> int:
         """Remove expired resources from the cache.
@@ -170,27 +191,25 @@ class BiocFileCache:
             Number of resources removed.
 
         Note:
-            - If `cleanup_interval` is None, this method will still run if called explicitly.
+            - Runs whenever called explicitly, even if `cleanup_interval` is None.
             - Only removes resources with non-None expiration dates.
         """
-        if not any([self.config.cleanup_interval, self._should_cleanup()]):
-            return 0  # Early return if automatic cleanup is disabled
-
         removed = 0
+        now = _now()
         with self.get_session() as session:
             # Only query resources that have expiration dates
             expired = (
                 session.query(Resource)
                 .filter(
                     Resource.expires.isnot(None),  # Only check resources with expiration
-                    Resource.expires < datetime.now(),
+                    Resource.expires < now,
                 )
                 .all()
             )
 
             for resource in expired:
                 try:
-                    Path(resource.rpath).unlink(missing_ok=True)
+                    self._resolve_rpath(resource.rpath, resource.rtype).unlink(missing_ok=True)
                     session.delete(resource)
                     removed += 1
                 except Exception as e:
@@ -198,15 +217,21 @@ class BiocFileCache:
 
             session.commit()
 
-        self._last_cleanup = datetime.now()
+        self._last_cleanup = now
         return removed
 
     ###############################
     ######>> get resources <<######
     ###############################
 
-    def get(self, rname: str = None, rid: str = None) -> Optional[dict]:
-        """Get resource by name from cache.
+    def get(
+        self,
+        rname: Optional[str] = None,
+        rid: Optional[str] = None,
+        wait: bool = True,
+        timeout: float = 30,
+    ) -> Optional[dict]:
+        """Get resource by name or id from cache.
 
         Args:
             rname:
@@ -215,31 +240,109 @@ class BiocFileCache:
             rid:
                 Resource id to search by.
 
+            wait:
+                Whether to wait for the cached file to exist on disk.
+                If False, returns the registered record immediately even if
+                the file is missing. Defaults to True.
+
+            timeout:
+                Maximum seconds to wait when `wait=True`. Defaults to 30.
+
         """
         if rname is None and rid is None:
             raise ValueError("either 'rname' or 'rid' must be provided.")
 
         with self.get_session() as session:
-            if rname is not None:
-                resource = session.query(Resource).filter(Resource.rname == rname).first()
-            elif rid is not None:
+            if rid is not None:
                 resource = session.query(Resource).filter(Resource.rid == rid).first()
+            else:
+                resource = session.query(Resource).filter(Resource.rname == rname).first()
 
             if resource is not None:
-                # Check if path exists with timeout
-                start = time()
-                timeout = 30
-                while not Path(str(self.config.cache_dir / resource.rpath)).exists():
-                    if time() - start >= timeout:
-                        raise TimeoutError(f"For resource: '{rname}' the rpath does not exist after {timeout} seconds.")
-                    sleep(0.1)
+                if wait:
+                    resolved_path = self._resolve_rpath(resource.rpath, resource.rtype)
+                    start = time()
+                    while not resolved_path.exists():
+                        if time() - start >= timeout:
+                            identifier = rid if rid is not None else rname
+                            raise TimeoutError(
+                                f"For resource: '{identifier}' the rpath does not exist after {timeout} seconds."
+                            )
+                        sleep(0.1)
 
                 # Update access time
-                resource.access_time = datetime.now()
+                resource.access_time = _now()
                 session.commit()
                 return self._get_detached_resource(session, resource)
 
         return None
+
+    def _add_to_session(
+        self,
+        session: Session,
+        rname: str,
+        fpath: Union[str, Path],
+        rtype: Literal["local", "web", "relative"] = "relative",
+        action: Literal["copy", "move", "asis"] = "copy",
+        expires: Optional[datetime] = None,
+        download: bool = True,
+        ext: bool = True,
+    ) -> Tuple[Resource, Optional[Path]]:
+        """Insert a resource record and store its file within an active session."""
+        if session.query(Resource).filter(Resource.rname == rname).first() is not None:
+            raise FileExistsError(f"Resource '{rname}' already exists")
+
+        fpath_val = Path(fpath) if rtype != "web" else fpath
+        tmp_dir: Optional[Path] = None
+
+        if rtype == "web":
+            outpath = download_web_file(str(fpath_val), None, download)
+            tmp_dir = outpath.parent
+            action = "copy"
+        else:
+            outpath = Path(fpath_val)
+
+        if action == "asis":
+            if rtype != "local":
+                logger.warning("If action='asis', rtype must be 'local'.")
+            rtype = "local"
+        elif rtype == "local":
+            rtype = "relative"
+
+        uuid_str = generate_uuid()
+        rpath = f"{uuid_str}_{outpath.name if ext else outpath.stem}" if action != "asis" else str(fpath_val)
+
+        resource = Resource(
+            rid=None,
+            rname=rname,
+            rpath=str(rpath),
+            rtype=rtype,
+            fpath=str(fpath_val),
+            expires=_normalize_datetime(expires),
+        )
+
+        copied_target: Optional[Path] = None
+        try:
+            session.add(resource)
+            session.flush()
+            resource.rid = generate_id(resource.id)
+
+            target_path = self._resolve_rpath(resource.rpath, resource.rtype)
+            copy_or_move(outpath, target_path, rname, action, False)
+            if action != "asis":
+                copied_target = target_path
+
+            resource.etag = calculate_file_hash(target_path, self.config.hash_algorithm)
+            
+            return resource, copied_target
+        except Exception:
+            if copied_target is not None and copied_target.exists():
+                copied_target.unlink(missing_ok=True)
+            
+            raise
+        finally:
+            if tmp_dir is not None:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def add(
         self,
@@ -263,7 +366,7 @@ class BiocFileCache:
             rtype:
                 Type of resource.
                 One of ``local``, ``web``, or ``relative``.
-                Defaults to ``local``.
+                Defaults to ``relative``.
 
             action:
                 How to handle the file ("copy", "move", or "asis").
@@ -284,54 +387,26 @@ class BiocFileCache:
         Returns:
             The `Resource` object added to the cache as dictionary.
         """
-        # self._validate_rname(rname)
-        fpath = Path(fpath) if rtype != "web" else fpath
-
-        if self.get(rname) is not None:
-            raise FileExistsError(f"Resource '{rname}' already exists")
-
-        if rtype == "web":
-            outpath = download_web_file(fpath, Path(fpath).name, download)
-            action = "copy"
-        else:
-            outpath = Path(fpath)
-
-        if action == "asis":
-            logger.warning("If action='asis', rtype must be 'local'.")
-            rtype = "local"
-
-        # Generate paths and check size
-        rid = generate_id(size=len(self))
-        uuid = generate_uuid()
-        rpath = f"{uuid}_{outpath.name if ext else outpath.stem}" if action != "asis" else fpath
-
-        # Create resource record
-        resource = Resource(
-            rid=rid,
-            rname=rname,
-            rpath=str(rpath),
-            rtype=rtype,
-            fpath=str(fpath),
-            expires=expires,
-        )
-
-        # Store file and update database
         with self.get_session() as session:
-            session.add(resource)
-            session.commit()
-
             try:
-                copy_or_move(outpath, self.config.cache_dir / rpath, rname, action, False)
-
-                # Calculate and store checksum
-                resource.etag = calculate_file_hash(self.config.cache_dir / rpath, self.config.hash_algorithm)
+                resource, _ = self._add_to_session(
+                    session=session,
+                    rname=rname,
+                    fpath=fpath,
+                    rtype=rtype,
+                    action=action,
+                    expires=expires,
+                    download=download,
+                    ext=ext,
+                )
                 session.commit()
-                result = self._get_detached_resource(session, resource)
-                return result
-
+                
+                return self._get_detached_resource(session, resource)
+            except FileExistsError:
+                session.rollback()
+                raise
             except Exception as e:
-                session.delete(resource)
-                session.commit()
+                session.rollback()
                 raise Exception("Failed to add resource") from e
 
     def add_batch(self, resources: List[Dict[str, Any]]) -> BiocFrame:
@@ -341,23 +416,36 @@ class BiocFileCache:
             resources:
                 List of resources to add.
         """
-        results = []
+        added_resources: List[Resource] = []
+        copied_targets: List[Path] = []
         with self.get_session() as session:
-            for resource_info in resources:
-                try:
-                    resource = self.add(**resource_info)
-                    results.append(resource)
-                except Exception as e:
-                    logger.error(f"Failed to add resource: {resource_info.get('rname')}", exc_info=e)
-                    session.rollback()
-                    raise
-        return results
+            try:
+                for resource_info in resources:
+                    resource, copied_target = self._add_to_session(session=session, **resource_info)
+                    added_resources.append(resource)
+                    if copied_target is not None:
+                        copied_targets.append(copied_target)
+
+                session.commit()
+                
+                return BiocFrame(
+                    convert_to_columnar([self._get_detached_resource(session, r) for r in added_resources])
+                )
+            except Exception as e:
+                logger.error("Failed to add batch of resources", exc_info=e)
+                session.rollback()
+                
+                for target in copied_targets:
+                    target.unlink(missing_ok=True)
+                
+                raise
 
     def update(
         self,
-        rname: str,
-        fpath: Union[str, Path],
+        rname: Optional[str] = None,
+        fpath: Union[str, Path] = None,
         action: Literal["copy", "move", "asis"] = "copy",
+        rid: Optional[str] = None,
     ) -> dict:
         """Update an existing resource.
 
@@ -372,36 +460,62 @@ class BiocFileCache:
                 Either ``copy``, ``move`` or ``asis``.
                 Defaults to ``copy``.
 
+            rid:
+                Optional resource id to identify the resource.
+
         Returns:
             Updated `Resource` object as dictionary.
 
         """
+        if rname is None and rid is None:
+            raise ValueError("either 'rname' or 'rid' must be provided.")
+        
+        if fpath is None:
+            raise ValueError("'fpath' must be provided.")
+
         fpath = Path(fpath)
         if not fpath.exists():
             raise FileNotFoundError(f"File '{fpath}' does not exist")
 
         with self.get_session() as session:
-            resource = session.query(Resource).filter(Resource.rname == rname).first()
+            if rid is not None:
+                resource = session.query(Resource).filter(Resource.rid == rid).first()
+            else:
+                resource = session.query(Resource).filter(Resource.rname == rname).first()
 
             if resource is None:
+                if rname is None:
+                    raise KeyError(f"Resource with rid '{rid}' not found")
                 return self.add(rname=rname, fpath=fpath, action=action)
 
-            old_path = Path(resource.rpath)
             try:
-                copy_or_move(fpath, old_path, rname, action, False)
+                if action == "asis":
+                    resource.rpath = str(fpath)
+                    resource.rtype = "local"
+                    target_path = fpath
+                else:
+                    if resource.rtype == "local":
+                        resource.rtype = "relative"
+                        resource.rpath = f"{generate_uuid()}_{fpath.name}"
+                    
+                    target_path = self._resolve_rpath(resource.rpath, resource.rtype)
+                    copy_or_move(fpath, target_path, resource.rname, action, False)
 
-                resource.last_modified_time = datetime.now()
-                resource.etag = calculate_file_hash(old_path, self.config.hash_algorithm)
+                resource.fpath = str(fpath)
+                resource.last_modified_time = _now()
+                resource.etag = calculate_file_hash(target_path, self.config.hash_algorithm)
 
                 session.commit()
+                
                 return self._get_detached_resource(session, resource)
 
             except Exception as e:
                 session.rollback()
+                
                 raise Exception("Failed to update resource") from e
 
-    def remove(self, rname: str) -> None:
-        """Remove a resource from cache by name.
+    def remove(self, rname: Optional[str] = None, rid: Optional[str] = None) -> None:
+        """Remove a resource from cache by name or id.
 
         Removes both the cached file and its database entry.
 
@@ -409,16 +523,25 @@ class BiocFileCache:
             rname:
                 Name to identify the resource in cache.
 
+            rid:
+                Resource id to identify the resource in cache.
+
         Raises:
             Exception: If resource removal fails
         """
+        if rname is None and rid is None:
+            raise ValueError("either 'rname' or 'rid' must be provided.")
+
         with self.get_session() as session:
-            resource = session.query(Resource).filter(Resource.rname == rname).first()
+            if rid is not None:
+                resource = session.query(Resource).filter(Resource.rid == rid).first()
+            else:
+                resource = session.query(Resource).filter(Resource.rname == rname).first()
 
             if resource is not None:
                 try:
                     # Try to remove the file first
-                    rpath = Path(resource.rpath)
+                    rpath = self._resolve_rpath(resource.rpath, resource.rtype)
                     if rpath.exists():
                         rpath.unlink()
 
@@ -428,7 +551,8 @@ class BiocFileCache:
 
                 except Exception as e:
                     session.rollback()
-                    raise Exception(f"Failed to remove resource '{rname}'") from e
+                    identifier = rid if rid is not None else rname
+                    raise Exception(f"Failed to remove resource '{identifier}'") from e
 
     def list_resources(self, rtype: Optional[str] = None, expired: Optional[bool] = None) -> BiocFrame:
         """List resources in the cache with optional filtering.
@@ -454,38 +578,52 @@ class BiocFileCache:
             if rtype:
                 query = query.filter(Resource.rtype == rtype)
             if expired is not None:
+                now = _now()
                 if expired:
                     query = query.filter(
                         Resource.expires.isnot(None),  # Only check resources with expiration
-                        Resource.expires < datetime.now(),
+                        Resource.expires < now,
                     )
                 else:
                     query = query.filter(
                         (Resource.expires.is_(None))  # Never expires
-                        | (Resource.expires > datetime.now())  # Not yet expired
+                        | (Resource.expires > now)  # Not yet expired
                     )
 
             resources = query.all()
             return BiocFrame(convert_to_columnar([self._get_detached_resource(session, r) for r in resources]))
 
-    def validate_resource(self, resource: Resource) -> bool:
+    def validate_resource(self, resource: Union[Resource, dict]) -> bool:
         """Validate resource integrity.
 
         Args:
             resource:
-                Resource to validate.
+                Resource ORM object or dictionary to validate.
 
         Returns:
             True if resource is valid, False otherwise.
         """
-        if not resource.etag:
+        if isinstance(resource, dict):
+            etag = resource.get("etag")
+            rpath = resource.get("rpath")
+            rtype = resource.get("rtype")
+            rname = resource.get("rname")
+        else:
+            etag = resource.etag
+            rpath = resource.rpath
+            rtype = resource.rtype
+            rname = resource.rname
+
+        if not etag:
             return True  # No validation if no checksum
 
         try:
-            current_hash = calculate_file_hash(Path(resource.rpath), self.config.hash_algorithm)
-            return current_hash == resource.etag
+            resolved_path = self._resolve_rpath(rpath, rtype)
+            current_hash = calculate_file_hash(resolved_path, self.config.hash_algorithm)
+            
+            return current_hash == etag
         except Exception as e:
-            logger.error(f"Failed to validate resource: {resource.rname}", exc_info=e)
+            logger.error(f"Failed to validate resource: {rname}", exc_info=e)
             return False
 
     # def export_metadata(self, path: Path) -> None:
@@ -528,11 +666,13 @@ class BiocFileCache:
             Tuple of (valid_count, invalid_count).
         """
         valid = invalid = 0
-        for resource in self.list_resources():
-            if self.validate_resource(resource):
-                valid += 1
-            else:
-                invalid += 1
+        with self.get_session() as session:
+            for resource in session.query(Resource).all():
+                if self.validate_resource(resource):
+                    valid += 1
+                else:
+                    invalid += 1
+        
         return valid, invalid
 
     def search(self, query: str, field: str = "rname", exact: bool = False) -> BiocFrame:
@@ -549,13 +689,17 @@ class BiocFileCache:
                 Whether to require exact match.
 
         Returns:
-            List of matching resources.
+            BiocFrame of matching resources.
         """
+        if field not in Resource.__table__.columns:
+            raise ValueError(f"Invalid search field: '{field}'")
+
+        column = getattr(Resource, field)
         with self.get_session() as session:
             if exact:
-                resources = session.query(Resource).filter(Resource[field] == query).all()
+                resources = session.query(Resource).filter(column == query).all()
             else:
-                resources = session.query(Resource).filter(Resource[field].ilike(f"%{query}%")).all()
+                resources = session.query(Resource).filter(column.ilike(f"%{query}%")).all()
 
             return BiocFrame(convert_to_columnar([self._get_detached_resource(session, r) for r in resources]))
 
@@ -567,7 +711,7 @@ class BiocFileCache:
                 session.query(Resource)
                 .filter(
                     Resource.expires.isnot(None),  # Only check resources with expiration
-                    Resource.expires < datetime.now(),
+                    Resource.expires < _now(),
                 )
                 .count()
             )
@@ -602,7 +746,7 @@ class BiocFileCache:
 
                 for resource in resources:
                     try:
-                        Path(resource.rpath).unlink(missing_ok=True)
+                        self._resolve_rpath(resource.rpath, resource.rtype).unlink(missing_ok=True)
                     except Exception as e:
                         if not force:
                             session.rollback()
@@ -622,7 +766,7 @@ class BiocFileCache:
                         except Exception as e:
                             logger.warning(f"Failed to remove {file}: {e}")
 
-            self._last_cleanup = datetime.now()
+            self._last_cleanup = _now()
             return True
 
         except Exception as e:
