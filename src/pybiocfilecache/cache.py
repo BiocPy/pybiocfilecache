@@ -124,9 +124,7 @@ class BiocFileCache:
 
     def _ensure_autoincrement(self, conn) -> None:
         """Migrate legacy resource table without AUTOINCREMENT so SQLite never reuses deleted row IDs."""
-        row = conn.execute(
-            text("SELECT sql FROM sqlite_master WHERE type='table' AND name='resource'")
-        ).fetchone()
+        row = conn.execute(text("SELECT sql FROM sqlite_master WHERE type='table' AND name='resource'")).fetchone()
         if row is None or not row[0] or "AUTOINCREMENT" in row[0].upper():
             return
 
@@ -135,10 +133,7 @@ class BiocFileCache:
         ).scalar()
         unique_clause = ", UNIQUE (rid)" if not dup_count else ""
 
-        cols = (
-            "id, rid, rname, create_time, access_time, rpath, "
-            "rtype, fpath, last_modified_time, etag, expires"
-        )
+        cols = "id, rid, rname, create_time, access_time, rpath, rtype, fpath, last_modified_time, etag, expires"
         conn.execute(
             text(
                 f"""
