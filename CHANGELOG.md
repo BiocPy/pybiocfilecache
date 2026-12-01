@@ -1,5 +1,10 @@
 # Changelog
 
+## Version 0.8.0
+
+- Upgrade to hatchit template
+- Fix issues with shared caches with R and Python interfaces. Added actions to test shared cache usage.
+
 ## Version 0.7.0
 
 - Fixing issues with using R and Python interfaces to the same cache directory.
