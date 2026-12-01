@@ -1,8 +1,10 @@
+from __future__ import annotations
+
 import logging
 import shutil
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from time import sleep, time
 from typing import Any, Literal
@@ -34,13 +36,13 @@ logger = logging.getLogger(__name__)
 
 def _now() -> datetime:
     """Return current UTC time as a naive datetime matching SQLite CURRENT_TIMESTAMP."""
-    return datetime.now(UTC).replace(tzinfo=None)
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def _normalize_datetime(dt: datetime | None) -> datetime | None:
     """Normalize an optional datetime to naive UTC."""
     if dt is not None and dt.tzinfo is not None:
-        return dt.astimezone(UTC).replace(tzinfo=None)
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
 
     return dt
 
