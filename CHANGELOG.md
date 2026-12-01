@@ -1,6 +1,6 @@
 # Changelog
 
-## Version 0.8.0
+## Version 0.8.0 - 0.8.1
 
 - Upgrade to hatchit template
 - Fix issues with shared caches with R and Python interfaces. Added actions to test shared cache usage.
