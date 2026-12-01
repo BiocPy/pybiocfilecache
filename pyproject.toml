@@ -1,27 +1,88 @@
-[build-system]
-# AVOID CHANGING REQUIRES: IT WILL BE UPDATED BY PYSCAFFOLD!
-requires = ["setuptools>=46.1.0", "setuptools_scm[toml]>=5", "wheel"]
-build-backend = "setuptools.build_meta"
+[project]
+name = "pybiocfilecache"
+dynamic = ["version"]
+description = "File based cache for resources and metadata"
+readme = "README.md"
+authors = [
+    { name = "Jayaram Kancherla", email = "jayaram.kancherla@gmail.com" },
+]
+requires-python = ">=3.9"
+dependencies = [
+    "biocframe",
+    "sqlalchemy",
+]
+keywords = [
+    "biocfilecache",
+    "cache",
+    "file-cache",
+    "sqlite",
+    "resource-management",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
 
-[tool.setuptools_scm]
-# See configuration details in https://github.com/pypa/setuptools_scm
-version_scheme = "no-guess-dev"
+[project.license]
+file = "LICENSE.txt"
+
+[project.urls]
+Homepage = "https://github.com/BiocPy/pybiocfilecache"
+Documentation = "https://biocpy.github.io/pybiocfilecache"
+Repository = "https://github.com/BiocPy/pybiocfilecache"
+"Bug Tracker" = "https://github.com/BiocPy/pybiocfilecache/issues"
+
+[project.optional-dependencies]
+testing = [
+    "pytest",
+    "pytest-cov",
+    "setuptools",
+]
+
+[build-system]
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+source = "vcs"
+fallback-version = "0.1.0"
 
 [tool.ruff]
 line-length = 120
 src = ["src"]
-exclude = ["tests"]
+exclude = ["tests", "docs"]
+
+[tool.ruff.lint]
 extend-ignore = ["F821"]
 
-[tool.ruff.pydocstyle]
+[tool.ruff.lint.pydocstyle]
 convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"__init__.py" = ["E402", "F401"]
 
 [tool.ruff.format]
 docstring-code-format = true
 docstring-code-line-length = 20
 
-[tool.ruff.per-file-ignores]
-"__init__.py" = ["E402", "F401"]
+[tool.mypy]
+strict = true
 
-[tool.black]
-force-exclude = "__init__.py"
+[tool.pytest.ini_options]
+addopts = "--cov=pybiocfilecache --cov-report term-missing"
+testpaths = ["tests"]
+
+[tool.bandit]
+exclude_dirs = ["tests"]
+skips = ["B110"]

@@ -7,7 +7,8 @@ import uuid
 import zlib
 from pathlib import Path
 from shutil import copy2, move
-from typing import List, Literal
+from typing import Literal
+from urllib.parse import urlparse
 
 __author__ = "Jayaram Kancherla"
 __copyright__ = "Jayaram Kancherla"
@@ -26,10 +27,9 @@ def generate_uuid() -> str:
     return uuid.uuid4().hex
 
 
-def generate_id(size) -> str:
-    """Generate unique identifier."""
-    size += 1
-    return "BFC" + str(size)
+def generate_id(row_id: int) -> str:
+    """Generate unique resource identifier from database row id."""
+    return f"BFC{row_id}"
 
 
 def validate_rname(rname: str, pattern: str) -> bool:
@@ -43,6 +43,7 @@ def calculate_file_hash(path: Path, algorithm: str = "md5") -> str:
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(4096), b""):
             hasher.update(chunk)
+
     return hasher.hexdigest()
 
 
@@ -88,7 +89,13 @@ def copy_or_move(
         raise Exception(f"Failed to store resource '{rname}' from '{source}' to '{target}'") from e
 
 
-def download_web_file(url: str, filename: str, download: bool):
+def download_web_file(url: str, filename: str | None = None, download: bool = True) -> Path:
+    """Download a web resource into a temporary directory."""
+
+    if not filename:
+        parsed_name = Path(urlparse(str(url)).path).name
+        filename = parsed_name or "download"
+
     tmp_dir = create_tmp_dir()
     outpath = tmp_dir / filename
     if download:
@@ -99,7 +106,7 @@ def download_web_file(url: str, filename: str, download: bool):
     return outpath
 
 
-def convert_to_columnar(list_of_dicts: List[dict]):
+def convert_to_columnar(list_of_dicts: list[dict]):
     if not list_of_dicts:
         return {}
 
@@ -109,4 +116,5 @@ def convert_to_columnar(list_of_dicts: List[dict]):
     for row in list_of_dicts:
         for col in column_names:
             result[col].append(row.get(col))
+
     return result

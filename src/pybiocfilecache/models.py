@@ -62,9 +62,10 @@ class Resource(Base):
     """
 
     __tablename__ = "resource"
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
-    rid = Column(Text())
+    rid = Column(Text(), unique=True)
     rname = Column(Text())
     create_time = Column(DateTime, server_default=func.now())
     access_time = Column(DateTime, server_default=func.now())
