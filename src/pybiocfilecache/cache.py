@@ -182,7 +182,7 @@ class BiocFileCache:
 
         return obj_dict
 
-    def __enter__(self) -> "BiocFileCache":
+    def __enter__(self) -> BiocFileCache:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
